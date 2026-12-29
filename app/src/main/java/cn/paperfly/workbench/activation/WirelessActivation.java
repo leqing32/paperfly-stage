@@ -259,7 +259,12 @@ public final class WirelessActivation {
             if(error instanceof ShellV2Result.ExitException)event+=" exit="+((ShellV2Result.ExitException)error).exitCode;
             try{diagnostics.record(event);diagnostics.freezeFailure();}catch(Throwable ignored){}
             message=pairing?"配对或启动未完成。请保持系统配对弹窗打开，检查配对码；已显示配对成功时可直接点“连接并继续”。":"激活未完成。请开启无线调试；首次使用先配对，也可在高级选项手动填写连接端口。";
-            if(pairing&&!"pairing".equals(failedPhase))message="配对已完成，但连接或启动服务未完成。无需重复输入配对码，可点“连接并继续”重试，或在高级选项中填写系统显示的连接端口。";
+            if(pairing&&!"pairing".equals(failedPhase)){
+                String stage="connect".equals(failedPhase)?"连接本机调试端口"
+                        :"launch".equals(failedPhase)?"启动本机工作台服务"
+                        :"binder".equals(failedPhase)?"等待工作台服务回调":failedPhase;
+                message="配对已完成，但「"+stage+"」未完成（"+errorType+"）。无需重复输入配对码，请核对无线调试连接端口或点击“连接并继续”重试。";
+            }
             else if(error instanceof io.github.muntashirakon.adb.AdbPairingRequiredException)
                 message="本机调试连接未接受当前配对。请核对系统显示的连接端口；端口正确时，请重新配对授权。";
             if(error instanceof IOException&&errorMessage!=null&&errorMessage.startsWith("未发现"))message=errorMessage+"。可在高级选项填写系统显示的端口重试。";

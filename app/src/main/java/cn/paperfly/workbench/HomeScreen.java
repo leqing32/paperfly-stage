@@ -267,9 +267,16 @@ final class HomeScreen extends ScrollView implements AutoCloseable {
         }
     }
 
+    private boolean pairingInputFocused() {
+        return (pairingCodeInput != null && pairingCodeInput.hasFocus())
+                || (pairingPortInput != null && pairingPortInput.hasFocus());
+    }
+
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        // 横屏软键盘弹起/收起会改变高度；用户输入配对码时不重建视图，避免键盘反复弹出收回。
+        if (pairingInputFocused()) return;
         HomeLayout next = measureCurrentLayout(w, h);
         if (!next.equals(lastLayout)) {
             scheduleRender();
@@ -383,7 +390,7 @@ final class HomeScreen extends ScrollView implements AutoCloseable {
         post(() -> {
             if (closed) return;
             scrollTo(0, scroll);
-            if (focusedKey != null) {
+            if (focusedKey != null && !"pairing_code".equals(focusedKey) && !"pairing_port".equals(focusedKey)) {
                 View target = focusTargets.get(focusedKey);
                 if (target != null && target.getVisibility() == VISIBLE && target.isEnabled()) {
                     target.requestFocus();
@@ -1099,7 +1106,8 @@ final class HomeScreen extends ScrollView implements AutoCloseable {
         GradientDrawable fieldBg = shape(dark() ? 0xff222732 : 0xfff0f2f6, 12);
         fieldBg.setStroke(Math.max(1, dp(0.75f)), cardBorder());
         edit.setBackground(fieldBg);
-        edit.setInputType(InputType.TYPE_CLASS_NUMBER | (isCode ? InputType.TYPE_NUMBER_VARIATION_PASSWORD : 0));
+        // 配对码为一次性 6 位数字，使用纯数字键盘避免厂商安全键盘在横屏下反复弹出。
+        edit.setInputType(InputType.TYPE_CLASS_NUMBER);
         if (isCode) {
             edit.setSaveEnabled(false);
             edit.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);

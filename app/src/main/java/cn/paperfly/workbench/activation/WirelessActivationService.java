@@ -20,6 +20,8 @@ public final class WirelessActivationService extends Service implements Wireless
     private WirelessActivation activation;
     private boolean listening;
     private int alertedPairingPort;
+    // 每次收到配对提交后递增 requestCode，强制系统重建 RemoteInput 并清空旧配对码草稿。
+    private int replyActionVersion = 1;
     private final Runnable expire=()->{if(activation!=null)activation.cancel();stopSelf();};
     @Override public void onCreate(){
         super.onCreate();
@@ -39,7 +41,11 @@ public final class WirelessActivationService extends Service implements Wireless
         if(PAIR.equals(action)){
             android.os.Bundle reply=RemoteInput.getResultsFromIntent(intent);
             String code=reply!=null&&reply.getCharSequence(REPLY)!=null?reply.getCharSequence(REPLY).toString():intent.getStringExtra("code");
+            if(reply!=null)reply.remove(REPLY);
+            replyActionVersion++;
             activation.pair(code,intent.getIntExtra("port",0));intent.removeExtra("code");
+            // 立即刷新通知以清除 RemoteInput 输入框残留的配对码。
+            getSystemService(NotificationManager.class).notify(NOTIFICATION,notification(activation.snapshot(),false));
         }else if(CONNECT.equals(action))activation.activate(intent.getIntExtra("port",0));else activation.prepare();
         return START_NOT_STICKY;
     }
@@ -63,9 +69,9 @@ public final class WirelessActivationService extends Service implements Wireless
         Intent open=new Intent(this,WirelessActivationActivity.class).putExtra(WirelessActivationActivity.RETURN_AFTER_ACTIVATION,true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         Intent reply=new Intent(this,WirelessActivationService.class).setAction(PAIR);
-        int replyFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        int replyFlags = PendingIntent.FLAG_CANCEL_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) replyFlags |= PendingIntent.FLAG_MUTABLE;
-        PendingIntent pairing=PendingIntent.getForegroundService(this,1,reply,replyFlags);
+        PendingIntent pairing=PendingIntent.getForegroundService(this,100+replyActionVersion,reply,replyFlags);
         RemoteInput input=new RemoteInput.Builder(REPLY).setLabel(state.pairingPort!=0?"输入 6 位配对码":"输入配对码，或“端口 配对码”").build();
         Notification.Action action=new Notification.Action.Builder(null,"输入配对码",pairing).addRemoteInput(input).build();
         Intent cancel=new Intent(this,WirelessActivationService.class).setAction(CANCEL);
@@ -74,7 +80,8 @@ public final class WirelessActivationService extends Service implements Wireless
         String detail=canPair&&state.pairingPort!=0?state.message+"\n请保持系统配对弹窗打开，再下拉通知输入配对码。":state.message;
         Notification.Builder builder=new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_workbench).setContentTitle("纸飞工作台2.0 · 无线激活")
                 .setContentText(state.message).setStyle(new Notification.BigTextStyle().bigText(detail))
-                .setContentIntent(content).setCategory(Notification.CATEGORY_STATUS).setOnlyAlertOnce(!alert).setOngoing(true);
+                .setContentIntent(content).setCategory(Notification.CATEGORY_STATUS).setOnlyAlertOnce(!alert).setOngoing(true)
+                .setRemoteInputHistory(null);
         if(canPair)builder.addAction(action);
         if(state.paired&&!state.busy&&state.pairingPort==0){
             Intent connectIntent=new Intent(this,WirelessActivationService.class).setAction(CONNECT);
