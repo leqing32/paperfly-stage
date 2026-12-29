@@ -10,17 +10,21 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import cn.paperfly.workbench.activation.WirelessActivation;
 import cn.paperfly.workbench.model.AppTarget;
 import cn.paperfly.workbench.model.WorkspaceCard;
 import cn.paperfly.workbench.model.WorkspaceDefinition;
@@ -47,6 +51,9 @@ final class HomeScreen extends ScrollView implements AutoCloseable {
         void activate();
         void help();
         void retry();
+        void submitPairing(String code, String port);
+        void openWirelessSettings();
+        void cancelPairing();
     }
 
     /** Centered button container so leading/trailing glyphs stay tight next to the label and never clip under long text. */
@@ -117,6 +124,11 @@ final class HomeScreen extends ScrollView implements AutoCloseable {
             setContentDescription(label.getText());
         }
 
+        void setLabel(CharSequence text) {
+            label.setText(text);
+            setContentDescription(text);
+        }
+
         void setTrailingVisible(boolean visible) {
             if (trailing != null) trailing.setVisibility(visible ? VISIBLE : GONE);
         }
@@ -138,6 +150,12 @@ final class HomeScreen extends ScrollView implements AutoCloseable {
     private TextView status;
     private View statusHitTarget;
     private ActionButton resume, recent;
+    private LinearLayout pairingCard;
+    private EditText pairingCodeInput, pairingPortInput;
+    private TextView pairingStatusText, pairingPortHint;
+    private ActionButton pairingSubmitBtn, pairingSettingsBtn, pairingCancelBtn;
+    private WirelessActivation.Snapshot pairingSnapshot;
+    private String draftPairingCode = "", draftPairingPort = "";
     private final List<View> configurationActions = new ArrayList<>(), openActions = new ArrayList<>();
     private final Map<String, View> focusTargets = new HashMap<>();
     private HomeLayout lastLayout;
@@ -288,9 +306,34 @@ final class HomeScreen extends ScrollView implements AutoCloseable {
         render(currentPresentation());
     }
 
+    void pairingState(WirelessActivation.Snapshot snapshot) {
+        pairingSnapshot = snapshot;
+        if (pairingCard != null) {
+            bindPairingState();
+        }
+    }
+
+    void clearPairingCode() {
+        draftPairingCode = "";
+        if (pairingCodeInput != null) {
+            pairingCodeInput.setText("");
+        }
+    }
+
     private void render(HomePresentation next) {
         presentation = next;
         removeCallbacks(pendingRender);
+        // 重建布局前暂存用户正在输入的配对码与端口，防止旋转或刷新导致输入丢失。
+        if (pairingCodeInput != null) draftPairingCode = pairingCodeInput.getText().toString();
+        if (pairingPortInput != null) draftPairingPort = pairingPortInput.getText().toString();
+        pairingCard = null;
+        pairingCodeInput = null;
+        pairingPortInput = null;
+        pairingStatusText = null;
+        pairingPortHint = null;
+        pairingSubmitBtn = null;
+        pairingSettingsBtn = null;
+        pairingCancelBtn = null;
         int scroll = getScrollY();
         String focusedKey = captureFocusedKey();
         lastNightMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
@@ -316,6 +359,13 @@ final class HomeScreen extends ScrollView implements AutoCloseable {
         LinearLayout.LayoutParams heroParams = new LinearLayout.LayoutParams(-1, -2);
         heroParams.topMargin = dp(layout.sizeClass == HomeLayout.SizeClass.COMPACT ? 14 : 20);
         box.addView(hero, heroParams);
+
+        if (!authorized && PlatformCapabilities.supportsWirelessPairing(android.os.Build.VERSION.SDK_INT)) {
+            View pair = wirelessPairingCard(layout);
+            LinearLayout.LayoutParams pairParams = new LinearLayout.LayoutParams(-1, -2);
+            pairParams.topMargin = dp(layout.sizeClass == HomeLayout.SizeClass.COMPACT ? 12 : 16);
+            box.addView(pair, pairParams);
+        }
 
         if (!(error != null && library == null)) {
             sectionHeading(layout);
@@ -924,6 +974,171 @@ final class HomeScreen extends ScrollView implements AutoCloseable {
         enable(recent, presentation.recentEnabled());
         for (View v : openActions) enable(v, presentation.actionsEnabled);
         for (View v : configurationActions) enable(v, presentation.actionsEnabled);
+        bindPairingState();
+    }
+
+    private View wirelessPairingCard(HomeLayout layout) {
+        boolean compact = layout.sizeClass == HomeLayout.SizeClass.COMPACT;
+        LinearLayout card = column();
+        int pad = dp(compact ? 16 : 20);
+        card.setPadding(pad, pad, pad, pad);
+        GradientDrawable bg = shape(cardBg(), 20);
+        bg.setStroke(Math.max(1, dp(0.75f)), cardBorder());
+        card.setBackground(bg);
+        pairingCard = card;
+
+        LinearLayout head = row();
+        FrameLayout iconBox = new FrameLayout(getContext());
+        iconBox.setBackground(shape(subtleSurface(), 11));
+        iconBox.addView(icon(WorkbenchIcon.Kind.CHECK, accentInk()),
+                new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        head.addView(iconBox, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        LinearLayout titleWrap = column();
+        TextView title = text("无线配对直连", compact ? 16 : 17, ink(), true);
+        titleWrap.addView(title);
+        TextView subtitle = text("在系统打开“使用配对码配对”弹窗后，可直接在此输入 6 位配对码（通知栏输入仍保留）",
+                12.5f, muted(), false);
+        subtitle.setLineSpacing(dp(2), 1f);
+        add(titleWrap, subtitle, 3);
+        LinearLayout.LayoutParams twp = new LinearLayout.LayoutParams(0, -2, 1f);
+        twp.setMarginStart(dp(12));
+        head.addView(titleWrap, twp);
+        card.addView(head);
+
+        pairingStatusText = text("正在等待无线调试配对服务…", 13.5f, ink(), false);
+        pairingStatusText.setLineSpacing(dp(2), 1f);
+        add(card, pairingStatusText, 12);
+
+        pairingPortHint = text("配对端口通常自动发现；若未自动识别，可在下方手动填写端口。", 12, muted(), false);
+        add(card, pairingPortHint, 4);
+
+        LinearLayout inputs = compact ? column() : row();
+        pairingCodeInput = pairingInputField("6 位配对码", true);
+        pairingCodeInput.setText(draftPairingCode);
+        pairingCodeInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        pairingCodeInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                submitHomePairing();
+                return true;
+            }
+            return false;
+        });
+        registerFocusTarget("pairing_code", pairingCodeInput);
+
+        pairingPortInput = pairingInputField("配对端口（自动发现，可留空）", false);
+        pairingPortInput.setText(draftPairingPort);
+        registerFocusTarget("pairing_port", pairingPortInput);
+
+        if (compact) {
+            inputs.addView(pairingCodeInput, new LinearLayout.LayoutParams(-1, -2));
+            LinearLayout.LayoutParams portLp = new LinearLayout.LayoutParams(-1, -2);
+            portLp.topMargin = dp(8);
+            inputs.addView(pairingPortInput, portLp);
+        } else {
+            inputs.addView(pairingCodeInput, new LinearLayout.LayoutParams(0, -2, 1f));
+            LinearLayout.LayoutParams portLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            portLp.setMarginStart(dp(10));
+            inputs.addView(pairingPortInput, portLp);
+        }
+        add(card, inputs, 12);
+
+        LinearLayout btns = compact ? column() : row();
+        int primaryBg = dark() ? 0xfff2f4f7 : 0xff1f242c;
+        int primaryInk = dark() ? 0xff14171c : 0xffffffff;
+        pairingSubmitBtn = new ActionButton(getContext(), "配对并连接", 14, primaryInk, null, WorkbenchIcon.Kind.NEXT, 15);
+        pairingSubmitBtn.setBackground(cardTouch(primaryBg, 0, 13));
+        pairingSubmitBtn.setMinimumHeight(dp(46));
+        pairingSubmitBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
+        pairingSubmitBtn.setOnClickListener(v -> submitHomePairing());
+        registerFocusTarget("pairing_submit", pairingSubmitBtn);
+
+        pairingSettingsBtn = new ActionButton(getContext(), "打开无线调试", 13.5f, accentInk(), null, null, 0);
+        pairingSettingsBtn.setBackground(cardTouch(subtleSurface(), cardBorder(), 13));
+        pairingSettingsBtn.setMinimumHeight(dp(46));
+        pairingSettingsBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
+        pairingSettingsBtn.setOnClickListener(v -> actions.openWirelessSettings());
+
+        pairingCancelBtn = new ActionButton(getContext(), "取消", 13.5f, muted(), null, null, 0);
+        pairingCancelBtn.setBackground(cardTouch(0, cardBorder(), 13));
+        pairingCancelBtn.setMinimumHeight(dp(46));
+        pairingCancelBtn.setPadding(dp(14), dp(10), dp(14), dp(10));
+        pairingCancelBtn.setVisibility(GONE);
+        pairingCancelBtn.setOnClickListener(v -> actions.cancelPairing());
+
+        if (compact) {
+            btns.addView(pairingSubmitBtn, new LinearLayout.LayoutParams(-1, -2));
+            LinearLayout secondaryRow = row();
+            secondaryRow.addView(pairingSettingsBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+            clp.setMarginStart(dp(8));
+            secondaryRow.addView(pairingCancelBtn, clp);
+            add(btns, secondaryRow, 8);
+        } else {
+            btns.addView(pairingSubmitBtn, new LinearLayout.LayoutParams(-2, -2));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+            slp.setMarginStart(dp(10));
+            btns.addView(pairingSettingsBtn, slp);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+            clp.setMarginStart(dp(10));
+            btns.addView(pairingCancelBtn, clp);
+        }
+        add(card, btns, 12);
+        bindPairingState();
+        return card;
+    }
+
+    private EditText pairingInputField(String hint, boolean isCode) {
+        EditText edit = new EditText(getContext());
+        edit.setHint(hint);
+        edit.setHintTextColor(muted());
+        edit.setTextColor(ink());
+        edit.setTextSize(14);
+        edit.setSingleLine(true);
+        edit.setPadding(dp(14), dp(11), dp(14), dp(11));
+        GradientDrawable fieldBg = shape(dark() ? 0xff222732 : 0xfff0f2f6, 12);
+        fieldBg.setStroke(Math.max(1, dp(0.75f)), cardBorder());
+        edit.setBackground(fieldBg);
+        edit.setInputType(InputType.TYPE_CLASS_NUMBER | (isCode ? InputType.TYPE_NUMBER_VARIATION_PASSWORD : 0));
+        if (isCode) {
+            edit.setSaveEnabled(false);
+            edit.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        }
+        return edit;
+    }
+
+    private void submitHomePairing() {
+        String codeText = pairingCodeInput == null ? "" : pairingCodeInput.getText().toString();
+        String portText = pairingPortInput == null ? "" : pairingPortInput.getText().toString();
+        actions.submitPairing(codeText, portText);
+    }
+
+    private void bindPairingState() {
+        if (pairingCard == null) return;
+        WirelessActivation.Snapshot snap = pairingSnapshot;
+        boolean busy = snap != null && snap.busy;
+        if (pairingStatusText != null) {
+            if (snap != null && !TextUtils.isEmpty(snap.message)) {
+                pairingStatusText.setText(snap.message);
+            } else {
+                pairingStatusText.setText("开启无线调试并打开配对弹窗后，在此输入 6 位配对码即可连接");
+            }
+            pairingStatusText.setTextColor(busy ? (dark() ? 0xfff2b45a : 0xffb56e18) : ink());
+        }
+        if (pairingPortHint != null) {
+            if (snap != null && snap.pairingPort != 0) {
+                pairingPortHint.setText("已自动发现配对端口：" + snap.pairingPort + "（可直接输入 6 位配对码）");
+            } else {
+                pairingPortHint.setText("尚未发现配对端口，请保持系统配对弹窗打开，或手动填写端口");
+            }
+        }
+        if (pairingSubmitBtn != null) {
+            pairingSubmitBtn.setLabel(busy ? "正在连接…" : "配对并连接");
+            enable(pairingSubmitBtn, !busy);
+        }
+        if (pairingCodeInput != null) pairingCodeInput.setEnabled(!busy);
+        if (pairingPortInput != null) pairingPortInput.setEnabled(!busy);
+        if (pairingCancelBtn != null) pairingCancelBtn.setVisibility(busy ? VISIBLE : GONE);
     }
 
     private static int appCount(WorkspaceDefinition definition) {

@@ -18,11 +18,14 @@ import java.util.function.BooleanSupplier;
 /** Reuses the scene's display lists to frost the small region beneath an open Dock folder. */
 final class StageScene extends FrameLayout {
     private static final int BLUR_RADIUS_DP = 18;
+    // 节流背景模糊重录频率至约 20fps，避免高刷动画期间每帧重做 18dp 模糊引发掉帧与耗电。
+    private static final long MIN_BACKDROP_UPDATE_INTERVAL_NS = 50_000_000L;
     private FolderBackdrop backdrop;
     private BooleanSupplier mirrorActive;
     private boolean railOverMirror;
     private boolean recordingBackdrop;
     private boolean backdropDirty = true;
+    private long lastBackdropUpdateNs;
 
     StageScene(Context context) {
         super(context);
@@ -67,6 +70,7 @@ final class StageScene extends FrameLayout {
         }
         if (backdrop.update(overlay, secondaryOverlay, left, top, width, height)) {
             backdropDirty = true;
+            lastBackdropUpdateNs = 0L;
             invalidate();
         }
     }
@@ -88,6 +92,7 @@ final class StageScene extends FrameLayout {
         backdrop.secondaryOverlay = null;
         backdrop.node.discardDisplayList();
         backdropDirty = true;
+        lastBackdropUpdateNs = 0L;
         invalidate();
     }
 
@@ -115,10 +120,16 @@ final class StageScene extends FrameLayout {
 
     @Override protected void dispatchDraw(Canvas canvas) {
         FolderBackdrop region = backdrop;
-        if (region != null && region.overlay != null && canvas.isHardwareAccelerated()
-                && (backdropDirty || !region.node.hasDisplayList())) {
-            backdropDirty = false;
-            recordFolderBackdrop(region);
+        if (region != null && region.overlay != null && canvas.isHardwareAccelerated()) {
+            boolean missing = !region.node.hasDisplayList();
+            long now = System.nanoTime();
+            boolean intervalElapsed = lastBackdropUpdateNs == 0L
+                    || now - lastBackdropUpdateNs >= MIN_BACKDROP_UPDATE_INTERVAL_NS;
+            if (missing || (backdropDirty && intervalElapsed)) {
+                backdropDirty = false;
+                lastBackdropUpdateNs = now;
+                recordFolderBackdrop(region);
+            }
         }
         super.dispatchDraw(canvas);
     }

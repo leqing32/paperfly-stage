@@ -1,0 +1,18 @@
+[package]
+name = "paperfly-motion"
+version = "0.1.0"
+edition = "2021"
+description = "纸飞工作台原生弹簧物理步进引擎（JNI）"
+
+[lib]
+name = "paperfly_motion"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"

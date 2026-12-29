@@ -16,3 +16,5 @@ dist/
 !.env.example
 
 __pycache__/
+rust/*/target/
+

@@ -82,7 +82,8 @@ import java.util.concurrent.Executors;
 public final class StageActivity extends Activity {
     static final String EXTRA_GESTURE_APP="workbench_gesture_app";
     private static final long INTERACTION_FRAME_GRACE_MS=1200;
-    private static final long PORTRAIT_PROBE_INTERVAL_MS=1000;
+    // 降低待机竖屏兼容性定时探测频率，减少后台唤醒耗电。
+    private static final long PORTRAIT_PROBE_INTERVAL_MS=2000;
     private static final long LEGACY_FULLSCREEN_SETTLE_MS=240;
     private static final long LEGACY_FULLSCREEN_REVERSE_SETTLE_MS=720;
     private static final long LEGACY_FULLSCREEN_PREVIEW_GRACE_MS=360;
@@ -339,16 +340,39 @@ public final class StageActivity extends Activity {
     private TransferDragController transferController;
     private final int[] transferSceneLoc=new int[2];
     private int transferEdgeScrollDir;
-    private final Runnable transferEdgeScrollTick=new Runnable(){
-        @Override public void run(){
+    private long transferEdgeLastNanos;
+    // 使用 Choreographer 按真实帧间隔驱动边缘滚动，匹配 90Hz/120Hz/144Hz 屏幕刷新率。
+    private final Choreographer.FrameCallback transferEdgeScrollFrame=new Choreographer.FrameCallback(){
+        @Override public void doFrame(long frameTimeNanos){
             if(ending||paused||transferEdgeScrollDir==0||!hyperMode()||transferController==null||!transferController.isActiveOverlay()){
-                transferEdgeScrollDir=0;
+                stopTransferEdgeScroll();
                 return;
             }
-            ribbon.onScrollBy(transferEdgeScrollDir*dp(12));
-            main.postDelayed(this,16L);
+            if(transferEdgeLastNanos!=0L){
+                double dt=Math.max(0d,Math.min(0.05d,(frameTimeNanos-transferEdgeLastNanos)/1e9d));
+                int delta=Math.round(transferEdgeScrollDir*dp(720f)*(float)dt);
+                if(delta!=0)ribbon.onScrollBy(delta);
+            }
+            transferEdgeLastNanos=frameTimeNanos;
+            Choreographer.getInstance().postFrameCallback(this);
         }
     };
+    private final Runnable transferEdgeScrollTick=this::startTransferEdgeScroll;
+    private void startTransferEdgeScroll(){
+        if(ending||paused||transferEdgeScrollDir==0||!hyperMode()||transferController==null||!transferController.isActiveOverlay()){
+            stopTransferEdgeScroll();
+            return;
+        }
+        transferEdgeLastNanos=0L;
+        Choreographer.getInstance().removeFrameCallback(transferEdgeScrollFrame);
+        Choreographer.getInstance().postFrameCallback(transferEdgeScrollFrame);
+    }
+    private void stopTransferEdgeScroll(){
+        transferEdgeScrollDir=0;
+        transferEdgeLastNanos=0L;
+        main.removeCallbacks(transferEdgeScrollTick);
+        Choreographer.getInstance().removeFrameCallback(transferEdgeScrollFrame);
+    }
     private final StageFullscreenMotion fullscreenMotion=new StageFullscreenMotion();
     private final android.view.ViewTreeObserver.OnPreDrawListener fullscreenLayout=this::layoutFullscreenFrame;
     private android.graphics.Insets fullscreenInsets=android.graphics.Insets.NONE;
@@ -431,8 +455,13 @@ public final class StageActivity extends Activity {
     private long lastDockInteractAt;
     private final StageRefreshRatePolicy refreshRatePolicy=new StageRefreshRatePolicy();
     private float appliedRefreshRate=-1f;
+    private int appliedDisplayModeId=-1;
     private long lastRefreshTouchAt;
     private final Runnable relaxRefreshRate=()->syncHostRefreshRate(false);
+    // 可复用的批量弹簧缓冲，供 Rust 原生物理引擎（NativeMotionBridge）每帧零分配调用。
+    private double[] motionBatchBuffer=new double[0];
+    // 动画尾帧延后一帧提交持久化，避免 SharedPreferences 写入拖慢切换收尾帧。
+    private final Runnable deferredSaveState=this::saveState;
     private boolean screenOffPaused;
     private ScreenOffPolicy screenOffCycle;
     private android.content.BroadcastReceiver screenOffUnlockReceiver;
@@ -2416,9 +2445,14 @@ public final class StageActivity extends Activity {
         void clearRailFrame(){
             railPreviewGate.reset();
             railPreviewClearPosted=false;
-            boolean hadPreview=railPreview!=null;
-            if(hadPreview)removeView(railPreview);
+            RailFramePreview old=railPreview;
             railPreview=null;
+            boolean hadPreview=old!=null;
+            if(hadPreview){
+                removeView(old);
+                // 先从视图树移除再释放 Bitmap，避免 12GB 设备多卡切换时原生内存堆积。
+                old.release();
+            }
             if(hadPreview&&!removed&&!ending)syncDisplayMirror(this);
         }
         void retainFullscreenFrame(CanvasUpdate update){retainFullscreenFrame(update,false);}
@@ -5489,8 +5523,30 @@ public final class StageActivity extends Activity {
         }
         startAnimation();
     }
+    private void ensureMotionBuffer(int springs){
+        int required=springs*NativeMotionBridge.STRIDE;
+        if(motionBatchBuffer.length<required){
+            motionBatchBuffer=new double[required];
+        }
+    }
+    private void packMotion(int index,StageMotion motion){
+        int base=index*NativeMotionBridge.STRIDE;
+        motionBatchBuffer[base]=motion.value;
+        motionBatchBuffer[base+1]=motion.velocity;
+        motionBatchBuffer[base+2]=motion.target;
+    }
+    private boolean unpackMotion(int index,StageMotion motion){
+        int base=index*NativeMotionBridge.STRIDE;
+        double value=motionBatchBuffer[base];
+        double velocity=motionBatchBuffer[base+1];
+        boolean wasMoving=motion.moving();
+        motion.value=value;
+        motion.velocity=velocity;
+        return wasMoving&&motion.moving();
+    }
     private void startAnimation(){
         if(animating||ending)return;
+        main.removeCallbacks(deferredSaveState);
         // Subsequent frames have already checked the mirrors in applyFrame().
         if(lastFrameNanos==0)retainStationaryPrimaryMirrors();
         portraitHint.hide();
@@ -5507,19 +5563,57 @@ public final class StageActivity extends Activity {
         // the first frame after startAnimation only presents the current pose.
         double dt=lastFrameNanos==0?0:(time-lastFrameNanos)/1e9;lastFrameNanos=time;boolean moving=false;animationFrames++;
         motionFrame.prepare(dt);
+        int windowCount=windows.size();
+        boolean trackOpenCanvas=openCanvasMode();
+        int ocCount=trackOpenCanvas?Math.min(OpenCanvasSession.MAX_VISIBLE,openCanvas.displaySlotCount()):0;
+        int maxSprings=windowCount*7+ocCount*4;
+        int springCount=0;
+        ensureMotionBuffer(maxSprings);
+        for(int wi=0;wi<windowCount;wi++){
+            AppWindow w=windows.get(wi);
+            packMotion(springCount++,w.x);
+            packMotion(springCount++,w.y);
+            packMotion(springCount++,w.width);
+            packMotion(springCount++,w.height);
+            packMotion(springCount++,w.tilt);
+            packMotion(springCount++,w.sweep);
+            packMotion(springCount++,w.sweepY);
+        }
+        int ocMask=0;
+        if(trackOpenCanvas){
+            for(int i=0;i<ocCount;i++){
+                if(openCanvas.isSlotEmpty(i)&&openCanvasEmptyW[i].value>0){
+                    ocMask|=1<<i;
+                    packMotion(springCount++,openCanvasEmptyX[i]);
+                    packMotion(springCount++,openCanvasEmptyY[i]);
+                    packMotion(springCount++,openCanvasEmptyW[i]);
+                    packMotion(springCount++,openCanvasEmptyH[i]);
+                }
+            }
+        }
+        NativeMotionBridge.stepBatch(dt,motionBatchBuffer,springCount);
+        int cursor=0;
         List<AppWindow> finished=null;
-        for(AppWindow w:windows){
-            boolean windowMoving=w.x.step(motionFrame);windowMoving|=w.y.step(motionFrame);windowMoving|=w.width.step(motionFrame);windowMoving|=w.height.step(motionFrame);windowMoving|=w.tilt.step(motionFrame);
-            boolean swiping=w.sweep.step(motionFrame)|w.sweepY.step(motionFrame);windowMoving|=swiping;moving|=windowMoving;
+        for(int wi=0;wi<windowCount;wi++){
+            AppWindow w=windows.get(wi);
+            boolean windowMoving=unpackMotion(cursor++,w.x);
+            windowMoving|=unpackMotion(cursor++,w.y);
+            windowMoving|=unpackMotion(cursor++,w.width);
+            windowMoving|=unpackMotion(cursor++,w.height);
+            windowMoving|=unpackMotion(cursor++,w.tilt);
+            boolean swiping=unpackMotion(cursor++,w.sweep)|unpackMotion(cursor++,w.sweepY);
+            windowMoving|=swiping;
+            moving|=windowMoving;
             if(w.railDragging&&!windowMoving&&!railDragArmed)w.railDragging=false;
             if(w.closing&&(!swiping||closingCardExited(w))){if(finished==null)finished=new ArrayList<>();finished.add(w);}
         }
-        if(openCanvasMode()){
-            int ocCount=Math.min(OpenCanvasSession.MAX_VISIBLE,openCanvas.displaySlotCount());
+        if(trackOpenCanvas){
             for(int i=0;i<ocCount;i++){
-                if(openCanvas.isSlotEmpty(i)&&openCanvasEmptyW[i].value>0){
-                    moving|=openCanvasEmptyX[i].step(motionFrame)|openCanvasEmptyY[i].step(motionFrame)
-                            |openCanvasEmptyW[i].step(motionFrame)|openCanvasEmptyH[i].step(motionFrame);
+                if((ocMask&(1<<i))!=0){
+                    moving|=unpackMotion(cursor++,openCanvasEmptyX[i])
+                            |unpackMotion(cursor++,openCanvasEmptyY[i])
+                            |unpackMotion(cursor++,openCanvasEmptyW[i])
+                            |unpackMotion(cursor++,openCanvasEmptyH[i]);
                 }
             }
         }
@@ -5539,7 +5633,10 @@ public final class StageActivity extends Activity {
             else updateSplitDivider();
             // Neighbours can finish making room before the pointer is released.
             // This pose is not the session order or a stable diagnostic scene.
-            if(!hyperLift.active()&&!hyperDrop.previewing())saveState();
+            if(!hyperLift.active()&&!hyperDrop.previewing()){
+                main.removeCallbacks(deferredSaveState);
+                main.post(deferredSaveState);
+            }
             syncRailActivity();discardPreparedFrame();
             syncHostRefreshRate(false);updateSecureWindowBanner();syncDisplayMirrors();
         }
@@ -7985,13 +8082,17 @@ public final class StageActivity extends Activity {
         WindowManager.LayoutParams attributes=getWindow().getAttributes();
         // Keep cutout policy constant so fullscreen does not change the host configuration.
         attributes.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-        float localMaxRate=LiveDisplay.preferredRefreshRate(WindowCompat.activityDisplay(this));
+        android.view.Display hostDisplay=WindowCompat.activityDisplay(this);
+        float localMaxRate=LiveDisplay.preferredRefreshRate(hostDisplay);
         refreshRatePolicy.setMaxRefreshRate(externalPresenter!=null?externalPresenter.effectiveRefreshRate(localMaxRate):localMaxRate);
         long now=SystemClock.uptimeMillis();
         boolean activeMotion=isHostMotionActive();
         float targetRate=paused||stopped||ending?0f:refreshRatePolicy.targetRefreshRate(now,activeMotion);
+        int targetModeId=LiveDisplay.preferredDisplayModeId(hostDisplay,targetRate);
         attributes.preferredRefreshRate=targetRate;
+        attributes.preferredDisplayModeId=targetModeId;
         appliedRefreshRate=targetRate;
+        appliedDisplayModeId=targetModeId;
         getWindow().setAttributes(attributes);
         scheduleRefreshRateRelax(now,activeMotion);
         WindowCompat.setSystemBarsVisible(getWindow(),!presentation.immersive());
@@ -8006,19 +8107,24 @@ public final class StageActivity extends Activity {
     private void syncHostRefreshRate(boolean returningFromStop){
         android.view.Window window=getWindow();
         if(window==null)return;
+        android.view.Display hostDisplay=WindowCompat.activityDisplay(this);
         // Sleep can change the available physical modes without a configuration change.
         if(returningFromStop){
-            float local=LiveDisplay.preferredRefreshRate(WindowCompat.activityDisplay(this));
+            float local=LiveDisplay.preferredRefreshRate(hostDisplay);
             refreshRatePolicy.setMaxRefreshRate(externalStageActive()?externalPresenter.effectiveRefreshRate(local):local);
         }
         long now=SystemClock.uptimeMillis();
         boolean activeMotion=isHostMotionActive();
         float targetRate=paused||stopped||ending?0f:refreshRatePolicy.targetRefreshRate(now,activeMotion);
-        if(returningFromStop||Math.abs(appliedRefreshRate-targetRate)>=0.01f){
+        int targetModeId=LiveDisplay.preferredDisplayModeId(hostDisplay,targetRate);
+        if(returningFromStop||Math.abs(appliedRefreshRate-targetRate)>=0.01f||appliedDisplayModeId!=targetModeId){
             appliedRefreshRate=targetRate;
+            appliedDisplayModeId=targetModeId;
             WindowManager.LayoutParams attributes=window.getAttributes();
-            if(returningFromStop||Math.abs(attributes.preferredRefreshRate-targetRate)>=0.01f){
+            if(returningFromStop||Math.abs(attributes.preferredRefreshRate-targetRate)>=0.01f
+                    ||attributes.preferredDisplayModeId!=targetModeId){
                 attributes.preferredRefreshRate=targetRate;
+                attributes.preferredDisplayModeId=targetModeId;
                 window.setAttributes(attributes);
             }
         }
@@ -9993,7 +10099,7 @@ public final class StageActivity extends Activity {
         if(desktopController!=null)desktopController.clearVeilsImmediate();
         if(externalPresenter!=null)externalPresenter.close();
         if(externalDisplay!=null)externalDisplay.close();
-        releaseAllDisplayMirrors();backgroundPickReturn=null;main.removeCallbacks(relaxRefreshRate);main.removeCallbacks(flushPendingImeCompat);main.removeCallbacks(transferEdgeScrollTick);unregisterDefaultImeObserver();unregisterScreenOffUnlockReceiver();if(rotationController!=null)rotationController.onDestroy();if(transferController!=null)transferController.destroy();if(oneStepController!=null)oneStepController.release();if(touchLayer!=null)touchLayer.close();if(imeLayer!=null)imeLayer.close();if(backGesture!=null)backGesture.close();if(active.get()==this){active.clear();WorkbenchUriDispatch.shared().cancel(queuedUriToken);queuedUriToken=null;}BridgeState.remove(bridgeListener);if(!ending)release();ending=true;uriCommandGeneration++;worker.shutdown();sampler.shutdown();icons.shutdownNow();background.close();dockRecents.close();uriRecents.close();dockVisibility.close();if(dockCatalog!=null)dockCatalog.close();if(packageEvents!=null)packageEvents.close();super.onDestroy();}
+        releaseAllDisplayMirrors();backgroundPickReturn=null;main.removeCallbacks(relaxRefreshRate);main.removeCallbacks(deferredSaveState);main.removeCallbacks(flushPendingImeCompat);stopTransferEdgeScroll();unregisterDefaultImeObserver();unregisterScreenOffUnlockReceiver();if(rotationController!=null)rotationController.onDestroy();if(transferController!=null)transferController.destroy();if(oneStepController!=null)oneStepController.release();if(touchLayer!=null)touchLayer.close();if(imeLayer!=null)imeLayer.close();if(backGesture!=null)backGesture.close();if(active.get()==this){active.clear();WorkbenchUriDispatch.shared().cancel(queuedUriToken);queuedUriToken=null;}BridgeState.remove(bridgeListener);if(!ending)release();ending=true;uriCommandGeneration++;worker.shutdown();sampler.shutdown();icons.shutdownNow();background.close();dockRecents.close();uriRecents.close();dockVisibility.close();if(dockCatalog!=null)dockCatalog.close();if(packageEvents!=null)packageEvents.close();super.onDestroy();}
     @Override public void onConfigurationChanged(Configuration config){
         if(oneStepController!=null)oneStepController.cancelVideoDrag();
         if(externalPresenter!=null)externalPresenter.cancelInput();
@@ -14119,20 +14225,18 @@ public final class StageActivity extends Activity {
                     float extent=hyperSession.vertical()?scene.getHeight():scene.getWidth();
                     int dir=TransferPolicy.edgeScrollDirection(pos,extent,dp(TransferPolicy.EDGE_SCROLL_ZONE_DP));
                     if(dir!=transferEdgeScrollDir){
+                        stopTransferEdgeScroll();
                         transferEdgeScrollDir=dir;
-                        main.removeCallbacks(transferEdgeScrollTick);
                         if(dir!=0)main.postDelayed(transferEdgeScrollTick,120L);
                     }
                 }else if(transferEdgeScrollDir!=0){
-                    transferEdgeScrollDir=0;
-                    main.removeCallbacks(transferEdgeScrollTick);
+                    stopTransferEdgeScroll();
                 }
             }
 
             @Override public void onDragEnded(){
                 if(transferEdgeScrollDir!=0){
-                    transferEdgeScrollDir=0;
-                    main.removeCallbacks(transferEdgeScrollTick);
+                    stopTransferEdgeScroll();
                 }
             }
 

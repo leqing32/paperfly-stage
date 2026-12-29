@@ -82,6 +82,55 @@ final class LiveDisplay {
         return preferredRefreshRate(manager.getDisplay(Display.DEFAULT_DISPLAY));
     }
 
+    /**
+     * 在与当前物理分辨率一致的显示模式中选取最接近目标刷新率的 modeId。
+     * 返回 0 表示交由系统自动/LTPO 降频省电。
+     */
+    static int resolveDisplayModeId(float targetRefreshRate, int[] modeIds, float[] rates) {
+        if (!(targetRefreshRate > 0f) || modeIds == null || rates == null) return 0;
+        int n = Math.min(modeIds.length, rates.length);
+        int bestMeetingId = 0;
+        float bestMeetingRate = -1f;
+        int bestOverallId = 0;
+        float bestOverallRate = -1f;
+        for (int i = 0; i < n; i++) {
+            float rate = rates[i];
+            int id = modeIds[i];
+            if (id <= 0 || !(rate > 0f)) continue;
+            if (rate >= targetRefreshRate - 0.5f && rate > bestMeetingRate) {
+                bestMeetingRate = rate;
+                bestMeetingId = id;
+            }
+            if (rate > bestOverallRate) {
+                bestOverallRate = rate;
+                bestOverallId = id;
+            }
+        }
+        return bestMeetingId != 0 ? bestMeetingId : bestOverallId;
+    }
+
+    static int preferredDisplayModeId(Display display, float targetRefreshRate) {
+        if (display == null || !(targetRefreshRate > 0f)) return 0;
+        Display.Mode current = display.getMode();
+        Display.Mode[] modes = display.getSupportedModes();
+        if (modes == null || modes.length == 0) return 0;
+        int[] ids = new int[modes.length];
+        float[] rates = new float[modes.length];
+        int count = 0;
+        for (Display.Mode mode : modes) {
+            if (current == null || (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight())) {
+                ids[count] = mode.getModeId();
+                rates[count] = mode.getRefreshRate();
+                count++;
+            }
+        }
+        if (count == 0) return 0;
+        return resolveDisplayModeId(targetRefreshRate,
+                java.util.Arrays.copyOf(ids, count),
+                java.util.Arrays.copyOf(rates, count));
+    }
+
     // A VirtualDisplay's refresh request is fixed at creation. Keep the local peak for unplug,
     // and allow a faster external signal without ever rebuilding a live task for a rate change.
     static float virtualRefreshRate(float localPeak, float outputHz) {

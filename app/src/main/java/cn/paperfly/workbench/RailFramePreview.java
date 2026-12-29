@@ -17,7 +17,8 @@ import java.util.function.Consumer;
 
 /** One in-memory frame, captured before hiding a task can clear its real display buffer. */
 final class RailFramePreview extends View {
-    static final int MAX_BUFFER_EDGE = 512;
+    // 提升至 1024 长边，消除高分屏侧边栏待机卡片文字发虚；配合及时 release() 控制 12GB 设备内存占用。
+    static final int MAX_BUFFER_EDGE = 1024;
 
     static boolean stationary(long frameNs, long nowNs) {
         return frameNs > 0 && nowNs - frameNs >= 70_000_000L;
@@ -32,7 +33,8 @@ final class RailFramePreview extends View {
     private final int contentWidth, contentHeight;
     private final RectF destination = new RectF();
     private final Rect cropRect = new Rect();
-    private final Paint imagePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final Paint imagePaint = new Paint(
+            Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
 
     static boolean hasReadablePixels(int right, int bottom, PixelSampler sampler) {
         return hasPixels(right, bottom, sampler, ~0);
@@ -87,6 +89,14 @@ final class RailFramePreview extends View {
         canvasPreview.setCallback(null);
         canvasPreview = null;
         invalidate();
+    }
+
+    /** 在视图从父容器移除后立即回收预览 Bitmap，降低多卡切换时的原生内存驻留。 */
+    void release() {
+        endOpenCanvasResize();
+        if (image != null && !image.isRecycled()) {
+            image.recycle();
+        }
     }
 
     @Override protected boolean verifyDrawable(android.graphics.drawable.Drawable who) {
@@ -241,6 +251,7 @@ final class RailFramePreview extends View {
     }
 
     @Override protected void onDraw(Canvas canvas) {
+        if (image == null || image.isRecycled()) return;
         if (canvasPreview != null) {
             canvasPreview.setBounds(0, 0, getWidth(), getHeight());
             canvasPreview.draw(canvas);

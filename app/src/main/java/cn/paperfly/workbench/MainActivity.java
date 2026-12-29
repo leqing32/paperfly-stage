@@ -8,6 +8,7 @@ import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsetsController;
@@ -15,9 +16,12 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import cn.paperfly.workbench.activation.PairingInput;
 import cn.paperfly.workbench.activation.RootActivation;
 import cn.paperfly.workbench.activation.ShizukuActivation;
+import cn.paperfly.workbench.activation.WirelessActivation;
 import cn.paperfly.workbench.activation.WirelessActivationActivity;
+import cn.paperfly.workbench.activation.WirelessActivationService;
 import cn.paperfly.workbench.update.UpdateClient;
 import cn.paperfly.workbench.data.WorkspacePersistence;
 import cn.paperfly.workbench.model.ReloadAppPolicy;
@@ -43,6 +47,8 @@ public final class MainActivity extends Activity {
     private TextView cancelRoot;
     private RootActivation rootActivation;
     private ShizukuActivation shizukuActivation;
+    private WirelessActivation wirelessActivation;
+    private boolean wirelessObserved;
     private boolean recentLoading;
     private final RecentEntry recentEntry=new RecentEntry();
     private WorkspaceLibrary library;
@@ -59,6 +65,7 @@ public final class MainActivity extends Activity {
     private final android.os.Handler main=new android.os.Handler(android.os.Looper.getMainLooper());
     private final RootActivation.Listener rootChanged=this::onRootChanged;
     private final Runnable shizukuChanged=this::onShizukuChanged;
+    private final WirelessActivation.Listener wirelessChanged=this::onWirelessChanged;
     private final Runnable tryAutoShizuku=()->{
         if(active&&route.pending()&&!ActivationHost.ready())shizukuActivation.activateAutomatically();
     };
@@ -92,6 +99,7 @@ public final class MainActivity extends Activity {
         if(gestureAwaitingFocus)route.stayHome();
         rootActivation=RootActivation.get(this);
         shizukuActivation=ShizukuActivation.get(this);
+        wirelessActivation=WirelessActivation.get(this);
         try{Activation.writeScript(this);}catch(Exception e){Toast.makeText(this,"激活脚本未生成，请重开 App 重试",Toast.LENGTH_LONG).show();}
         int paper=HomeScreen.paperColor(this);
         getWindow().setStatusBarColor(paper);getWindow().setNavigationBarColor(paper);
@@ -104,6 +112,9 @@ public final class MainActivity extends Activity {
             public void activate(){openActivation();}
             public void help(){helpPanel();}
             public void retry(){reloadLibrary();}
+            public void submitPairing(String code,String port){startInlinePairing(code,port);}
+            public void openWirelessSettings(){openWirelessDebuggingSettings();}
+            public void cancelPairing(){sendWirelessService(WirelessActivationService.CANCEL,null,0);}
         });
         FrameLayout entry=new FrameLayout(this);
         entryContainer=entry;
@@ -216,6 +227,53 @@ public final class MainActivity extends Activity {
             if(route.pending()&&rootActivation.activateAutomatically())return;
         }
         updateEnter();
+    }
+    private void onWirelessChanged(WirelessActivation.Snapshot snapshot){
+        if(!active||isFinishing()||isDestroyed()||home==null)return;
+        home.pairingState(snapshot);
+    }
+    /** 仅在主界面可见且未激活时开启 mDNS 配对发现，激活完成或退至后台立即停止以降低耗电。 */
+    private void syncWirelessDiscovery(){
+        if(wirelessActivation==null||!PlatformCapabilities.supportsWirelessPairing(Build.VERSION.SDK_INT))return;
+        boolean need=active&&!authorized&&!isFinishing()&&!isDestroyed();
+        if(need&&!wirelessObserved){
+            wirelessObserved=true;
+            wirelessActivation.discover(this,true);
+            wirelessActivation.observe(wirelessChanged);
+        }else if(!need&&wirelessObserved){
+            wirelessObserved=false;
+            wirelessActivation.unobserve(wirelessChanged);
+            wirelessActivation.discover(this,false);
+        }
+    }
+    private void startInlinePairing(String rawCode,String rawPort){
+        try{
+            int port=PairingInput.port(rawPort);
+            PairingInput.parse(rawCode,port);
+            if(home!=null)home.clearPairingCode();
+            sendWirelessService(WirelessActivationService.PAIR,rawCode,port);
+        }catch(IllegalArgumentException error){
+            Toast.makeText(this,error.getMessage(),Toast.LENGTH_LONG).show();
+        }
+    }
+    private void sendWirelessService(String action,String code,int port){
+        Intent intent=new Intent(this,WirelessActivationService.class).setAction(action).putExtra("port",port);
+        if(code!=null)intent.putExtra("code",code);
+        try{
+            startForegroundService(intent);
+        }catch(RuntimeException error){
+            Toast.makeText(this,"无法启动无线配对服务，请保持 App 在前台后重试",Toast.LENGTH_LONG).show();
+        }
+    }
+    private void openWirelessDebuggingSettings(){
+        Intent direct=new Intent("android.settings.WIRELESS_DEBUGGING_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try{startActivity(direct);}catch(Exception error){
+            try{startActivity(new Intent().setClassName("com.android.settings","com.android.settings.Settings$WirelessDebuggingActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
+            catch(Exception unavailable){
+                try{startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).putExtra(":settings:fragment_args_key","toggle_adb_wireless").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
+                catch(Exception e){startActivity(new Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
+            }
+        }
     }
     private void tryShortcut(){
         if(!authorized||!workspaceLoaded||!active||shortcutLoaded||shortcutId==null||launching)return;
@@ -433,6 +491,7 @@ public final class MainActivity extends Activity {
     private void updateEnter(){
         renderEntry();
         home.state(authorized,workspaceLoaded,launching,recentLoading);
+        syncWirelessDiscovery();
         boolean entryReady=authorized&&!rootActivation.snapshot().busy;
         if(entryReady&&workspaceLoaded&&!launching)tryShortcut();
         if(route.take(active,entryReady,workspaceLoaded,launching,shortcutId!=null)){routingStage=true;enterWorkspace();}
@@ -540,6 +599,7 @@ public final class MainActivity extends Activity {
                 .setPositiveButton(android.R.string.ok,null).create());
     }
     @Override protected void onStop(){gestureAwaitingFocus=false;gestureComponent=null;resolvingGesture=false;active=false;entryGeneration++;cancelAutoEntryFallback();
+        syncWirelessDiscovery();
         if(rootActivation!=null)rootActivation.unobserve(rootChanged);
         if(shizukuActivation!=null)shizukuActivation.removeListener(shizukuChanged);recentEntry.cancel();super.onStop();}
     private void requestAddQuickSettingsTile(){
@@ -587,5 +647,5 @@ public final class MainActivity extends Activity {
         .setPositiveButton("检查激活",(d,w)->controller.refresh()).setNeutralButton("复制命令",(d,w)->getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("USB 激活",Activation.COMMAND))).show();}
     private void report(){String details=getSharedPreferences("workspace",MODE_PRIVATE).getString("last_stage_report","尚无窗口记录。");new AlertDialog.Builder(this).setTitle("最近的窗口记录").setMessage(details)
         .setPositiveButton("完成",null).setNeutralButton("设备诊断",(d,w)->controller.diagnose()).show();}
-    @Override protected void onDestroy(){cancelPendingUriToken();active=false;loadGeneration++;cancelAutoEntryFallback();recentEntry.close();if(activeDialog!=null)activeDialog.dismiss();if(controller!=null)controller.close();if(home!=null)home.close();super.onDestroy();}
+    @Override protected void onDestroy(){cancelPendingUriToken();active=false;syncWirelessDiscovery();loadGeneration++;cancelAutoEntryFallback();recentEntry.close();if(activeDialog!=null)activeDialog.dismiss();if(controller!=null)controller.close();if(home!=null)home.close();super.onDestroy();}
 }

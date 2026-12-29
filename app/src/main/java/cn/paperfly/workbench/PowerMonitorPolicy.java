@@ -7,7 +7,8 @@ import java.util.Locale;
  * Kept free of Android dependencies so unit tests and architecture checks verify all edge cases.
  */
 final class PowerMonitorPolicy {
-    static final long INTERVAL_MS = 2000L;
+    // 适当放宽功耗面板采样周期，降低可见状态下的轮询唤醒开销。
+    static final long INTERVAL_MS = 3000L;
     static final long NONE = -1L;
 
     /** BatteryManager.BATTERY_STATUS_* constants mirrored for pure-Java evaluation. */
