@@ -65,12 +65,18 @@ final class Activation {
         if (!temporary.renameTo(target)) throw new IOException("无法生成 USB 激活脚本");
     }
 
+    /** 将启动脚本换行符统一规范化为 Unix LF，避免 Windows 签出 CRLF 导致 Android sh 执行报错。 */
+    static String normalizeScriptLineEndings(String raw) {
+        if (raw == null) return "";
+        return raw.replace("\r\n", "\n").replace('\r', '\n');
+    }
+
     static String scriptBody(Context context) throws IOException {
         try (InputStream script = context.getAssets().open("activate.sh")) {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             byte[] buffer = new byte[4096];
             for (int count; (count = script.read(buffer)) != -1; ) bytes.write(buffer, 0, count);
-            return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+            return normalizeScriptLineEndings(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
         }
     }
 

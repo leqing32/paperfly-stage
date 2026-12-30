@@ -17,6 +17,23 @@ import java.util.UUID;
 import static org.junit.Assert.*;
 
 public final class ActivationTest {
+    @Test public void scriptLineEndingsAreNormalizedToUnixLf() {
+        assertEquals("export PATH\necho ok\n", Activation.normalizeScriptLineEndings("export PATH\r\necho ok\r"));
+        assertEquals("", Activation.normalizeScriptLineEndings(null));
+    }
+
+    @Test public void bundledActivateScriptUsesUnixLineEndings() throws IOException {
+        Path scriptPath = Paths.get("src/main/assets/activate.sh");
+        if (!Files.exists(scriptPath)) {
+            scriptPath = Paths.get("app/src/main/assets/activate.sh");
+        }
+        byte[] bytes = Files.readAllBytes(scriptPath);
+        assertTrue("activate.sh should not be empty", bytes.length > 0);
+        for (byte b : bytes) {
+            assertNotEquals("activate.sh must use LF only (found CR byte)", (byte) '\r', b);
+        }
+    }
+
     @Test public void rootBootstrapLoadsOnlyInstalledApkAndAvoidsShellFiles() {
         UUID request = UUID.randomUUID();
         String script = Activation.rootScriptBody(request);
